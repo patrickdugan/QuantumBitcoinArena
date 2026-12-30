@@ -73,6 +73,18 @@ impl HashKind {
     }
 }
 
+/// Constant-time byte-slice equality (returns `false` immediately only when lengths differ).
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// Tagged SHA-256, `SHA256(SHA256(tag) || SHA256(tag) || parts...)` (BIP-340 style).
 pub fn tagged(tag: &str, parts: &[&[u8]]) -> [u8; 32] {
     let t = sha256::Hash::hash(tag.as_bytes()).to_byte_array();

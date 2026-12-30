@@ -62,6 +62,7 @@ fn vectors(path: &str) {
 
 fn regtest() {
     let rpc = Rpc::new(18643, "pqcd", "pqcd-regtest-only");
+    rpc.assert_regtest().expect("node must be running Bitcoin regtest");
     let _ = rpc.call(None, "createwallet", json!(["pqcd"]));
     let _ = rpc.call(None, "loadwallet", json!(["pqcd"]));
     let w = Some("pqcd");

@@ -541,3 +541,62 @@ fn table_covers_every_admissible_opening() {
         assert_eq!(v, sp.decode_value(&c).unwrap());
     }
 }
+
+// ------------------------------------------------------------ 7. defensive verification regressions
+
+#[test]
+fn merkle_verify_rejects_out_of_bounds_index_and_empty_tree() {
+    let leaves: Vec<[u8; 32]> = (0..5u8).map(|i| [i.wrapping_add(1); 32]).collect();
+    let root = gadget::merkle_root(leaves.clone());
+    // Legitimate proof verifies.
+    for idx in 0..leaves.len() {
+        let path = gadget::merkle_path(&leaves, idx);
+        assert!(gadget::merkle_verify(&root, leaves[idx], idx, leaves.len(), &path));
+    }
+    // Forged proofs using leaf == root with idx >= n and empty path MUST fail.
+    for bad_idx in [5usize, 6, 7, 8, 16, 1024] {
+        assert!(!gadget::merkle_verify(&root, root, bad_idx, leaves.len(), &[]));
+    }
+    // Empty tree (n == 0) must never accept any proof.
+    assert!(!gadget::merkle_verify(&[0u8; 32], [0u8; 32], 0, 0, &[]));
+    assert!(!gadget::merkle_verify(&[0u8; 32], [0u8; 32], 7, 0, &[]));
+}
+
+#[test]
+fn commitment_and_scheme_reject_invalid_parameters_without_panicking() {
+    // Non-power-of-two L must be caught by Commitment::validate() and verify_digit().
+    let bad_scheme = Scheme::Acw { k: 3, l: 7, hash: H };
+    let bad_com = Commitment {
+        scheme: bad_scheme,
+        pks: vec![vec![vec![1u8; 20], vec![2u8; 20], vec![3u8; 20]]],
+    };
+    assert_eq!(bad_com.validate(), Err(CommitmentDefect::Shape));
+    let dummy_open = DigitOpening {
+        openers: vec![vec![0u8; 20]; 3],
+        posted: vec![0, 0],
+    };
+    assert!(bad_com.verify_digit(0, &dummy_open).is_err());
+    assert!(Opening::from_witness_stack(&Scheme::Acw { k: 0, l: 8, hash: H }, &[]).is_none());
+
+    // Overflow / OOM parameter pairs rejected cleanly by CodewordSpace::try_new & Scheme::validate.
+    assert!(CodewordSpace::try_new(1, 8).is_err());
+    assert!(CodewordSpace::try_new(1000, 1024).is_err());
+    assert!(CodewordSpace::try_new(u32::MAX, 4).is_err());
+    assert!(Scheme::Acw { k: 4, l: 2048, hash: H }.validate().is_err());
+    assert!(Scheme::Acw { k: 64, l: 16, hash: H }.validate().is_err());
+}
+
+#[test]
+fn verifier_and_recover_payload_handle_oob_and_truncated_inputs_safely() {
+    let s = acw(3, 8);
+    let (sk, mut com) = one_digit_key(s, 19);
+    let honest = sk.open_digit(0, 0);
+    // Out-of-bounds digit index returns Err instead of panicking.
+    assert!(com.verify_digit(5, &honest).is_err());
+    // Truncated DigitTable returns Err instead of panicking.
+    let empty_table = gadget::DigitTable { rows: vec![], root: [0u8; 32] };
+    assert!(gadget::recover_payload(&com, 0, &honest, &empty_table, b"t").is_err());
+    // Malformed commitment row length returns Err instead of panicking.
+    com.pks[0].pop();
+    assert!(com.verify_digit(0, &honest).is_err());
+}

@@ -12,7 +12,7 @@
 //! opener already revealed. See `docs/security.md`.
 
 use crate::codeword::CodewordSpace;
-use crate::hash::{pad, tagged, Digest};
+use crate::hash::{ct_eq, pad, tagged, Digest};
 use crate::scheme::{Commitment, DigitOpening, Scheme, SecretKey, VerifyError};
 
 /// Table for one digit.
@@ -55,6 +55,7 @@ pub fn merkle_root(mut level: Vec<[u8; 32]>) -> [u8; 32] {
 
 /// Merkle authentication path for leaf `idx`.
 pub fn merkle_path(leaves: &[[u8; 32]], mut idx: usize) -> Vec<[u8; 32]> {
+    assert!(idx < leaves.len(), "merkle_path index {idx} out of bounds for {} leaves", leaves.len());
     let mut level = leaves.to_vec();
     let mut path = Vec::new();
     while level.len() > 1 {
@@ -74,6 +75,9 @@ pub fn merkle_path(leaves: &[[u8; 32]], mut idx: usize) -> Vec<[u8; 32]> {
 
 /// Verify a Merkle path produced by [`merkle_path`].
 pub fn merkle_verify(root: &[u8; 32], leaf: [u8; 32], mut idx: usize, mut n: usize, path: &[[u8; 32]]) -> bool {
+    if n == 0 || idx >= n {
+        return false;
+    }
     let mut h = leaf;
     let mut it = path.iter();
     while n > 1 {
@@ -85,7 +89,7 @@ pub fn merkle_verify(root: &[u8; 32], leaf: [u8; 32], mut idx: usize, mut n: usi
         idx /= 2;
         n = n.div_ceil(2);
     }
-    it.next().is_none() && &h == root
+    it.next().is_none() && ct_eq(&h, root)
 }
 
 /// Concatenated openers of codeword `c` for digit `d` (the pad seed).
@@ -140,7 +144,7 @@ pub fn value_commitments(table_id: &[u8], d: usize, bits: u32, payload: &dyn Fn(
 
 /// Check one recovered payload against its value commitment.
 pub fn check_value(table_id: &[u8], d: usize, v: u64, payload: &[u8], commitment: &[u8; 32]) -> bool {
-    &tagged("pqcd/value", &[&ctx(table_id, d), &v.to_le_bytes(), payload]) == commitment
+    ct_eq(&tagged("pqcd/value", &[&ctx(table_id, d), &v.to_le_bytes(), payload]), commitment)
 }
 
 /// Evaluator side: from a verified digit opening, derive the payload of the opened codeword.
@@ -152,11 +156,16 @@ pub fn recover_payload(
     table_id: &[u8],
 ) -> Result<(u64, Vec<u8>), VerifyError> {
     let val = com.verify_digit(d, opening)?;
-    let Scheme::Acw { k, l, .. } = com.scheme else { panic!("ACW only") };
-    let sp = CodewordSpace::new(k, l);
-    let rank = sp.rank(&val.codeword).expect("verified codeword is admissible") as usize;
+    let Scheme::Acw { k, l, .. } = com.scheme else {
+        return Err(VerifyError::Arity { digit: d });
+    };
+    let sp = CodewordSpace::try_new(k, l).map_err(|_| VerifyError::Arity { digit: d })?;
+    let rank = sp
+        .rank(&val.codeword)
+        .and_then(|r| usize::try_from(r).ok())
+        .ok_or(VerifyError::OutOfRange { digit: d })?;
+    let row = table.rows.get(rank).ok_or(VerifyError::OutOfRange { digit: d })?;
     let seed: Vec<u8> = opening.openers.iter().flat_map(|o| o.iter().copied()).collect();
-    let row = &table.rows[rank];
     let p = pad(&seed, &ctx(table_id, d), row.len());
     Ok((val.value, row.iter().zip(&p).map(|(a, b)| a ^ b).collect()))
 }
