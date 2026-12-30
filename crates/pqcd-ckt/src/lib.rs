@@ -24,7 +24,7 @@ use ckt_gobble::{
     ByteLabel, Ciphertext, Engine, InputTranslationMaterial, Label,
 };
 use pqcd::gadget::{self, DigitTable};
-use pqcd::hash::tagged;
+use pqcd::hash::{ct_eq, tagged};
 use pqcd::scheme::{Commitment, Opening, Scheme, SecretKey};
 use pqcd::HashKind;
 use rand::{RngCore, SeedableRng};
@@ -104,6 +104,25 @@ pub struct GarblerSecrets {
     pub out_labels: [[u8; 16]; 2],
     /// The conditional-disclosure secret.
     pub fault_secret: [u8; 32],
+}
+
+impl Drop for GarblerSecrets {
+    fn drop(&mut self) {
+        self.delta.fill(0);
+        for l in &mut self.in_false {
+            l.fill(0);
+        }
+        for byte in &mut self.byte_labels {
+            for l in byte {
+                l.fill(0);
+            }
+        }
+        for l in &mut self.out_labels {
+            l.fill(0);
+        }
+        self.fault_secret.fill(0);
+        std::hint::black_box(&self.fault_secret);
+    }
 }
 
 /// Everything published (and what an evaluator needs).
@@ -251,17 +270,36 @@ pub enum RecoverError {
 
 /// Evaluator: from an ACW opening of the two bytes, recover the bit labels and values.
 pub fn labels_from_opening(p: &Public, opening: &Opening) -> Result<(Vec<[u8; 16]>, Vec<bool>, u16), RecoverError> {
+    if opening.digits.len() != N_BYTES {
+        return Err(RecoverError::Opening(pqcd::VerifyError::DigitCount {
+            expected: N_BYTES,
+            got: opening.digits.len(),
+        }));
+    }
+    if p.commitment.scheme != BYTE_SCHEME
+        || p.commitment.n_digits() != N_BYTES
+        || p.commitment.validate().is_err()
+    {
+        return Err(RecoverError::Opening(pqcd::VerifyError::Arity { digit: 0 }));
+    }
     let mut labels = Vec::with_capacity(N_IN);
     let mut values = Vec::with_capacity(N_IN);
     let mut x: u16 = 0;
     for b in 0..N_BYTES {
-        let (v, payload) = gadget::recover_payload(&p.commitment, b, &opening.digits[b], &p.tables[b], &p.table_id)
+        let table = p.tables.get(b).ok_or(RecoverError::LabelCommitment { byte: b })?;
+        let (v, payload) = gadget::recover_payload(&p.commitment, b, &opening.digits[b], table, &p.table_id)
             .map_err(RecoverError::Opening)?;
-        if !gadget::check_value(&p.table_id, b, v, &payload, &p.value_commitments[b][v as usize]) {
+        let Some(vc) = p.value_commitments.get(b).and_then(|vcs| vcs.get(v as usize)) else {
+            return Err(RecoverError::LabelCommitment { byte: b });
+        };
+        if !gadget::check_value(&p.table_id, b, v, &payload, vc) {
             return Err(RecoverError::LabelCommitment { byte: b });
         }
-        let wide: [u8; 16] = payload.try_into().expect("16-byte wide label");
-        let bit_labels = translate_input(b as u64, Label::from(wide), v as u8, p.input_translation[b]);
+        let wide: [u8; 16] = payload.try_into().map_err(|_| RecoverError::LabelCommitment { byte: b })?;
+        let Some(translation) = p.input_translation.get(b) else {
+            return Err(RecoverError::LabelCommitment { byte: b });
+        };
+        let bit_labels = translate_input(b as u64, Label::from(wide), v as u8, *translation);
         for i in 0..8 {
             labels.push(bit_labels[i].into());
             values.push((v >> i) & 1 == 1);
@@ -303,7 +341,7 @@ pub fn evaluate(p: &Public, labels: &[[u8; 16]], values: &[bool]) -> Evaluation 
     e.get_labels(&[OUT_WIRE as u64], &mut l);
     e.get_values(&[OUT_WIRE as u64], &mut v);
     let dec = translate_output(&[Label::from(l[0])], &v, &p.output_translation).expect("one output")[0];
-    let secret = dec.filter(|s| tagged("pqcd-ckt/secret", &[s]) == p.secret_commitment);
+    let secret = dec.filter(|s| ct_eq(&tagged("pqcd-ckt/secret", &[s]), &p.secret_commitment));
     Evaluation { output_label: l[0], output_value: v[0], secret, raw_decryption: dec }
 }
 

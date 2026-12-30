@@ -136,3 +136,41 @@ fn tampered_table_row_is_caught_by_the_value_commitment() {
     assert_eq!(labels_from_opening(&p, &opening), Err(RecoverError::LabelCommitment { byte: 1 }));
     let _ = gadget::merkle_root; // the Merkle root over rows would also change; see pqcd::gadget
 }
+
+#[test]
+fn malformed_opening_table_or_commitment_returns_error_without_panicking() {
+    let (sec, p) = setup(SEED, TARGET);
+    let (opening, _) = reveal_and_evaluate(&sec, &p, 0x1234);
+
+    // Truncated opening (missing digit).
+    let short_opening = Opening { digits: vec![opening.digits[0].clone()] };
+    assert!(matches!(labels_from_opening(&p, &short_opening), Err(RecoverError::Opening(_))));
+
+    // Duplicate commitment terminal (malicious garbler equivocation attempt).
+    let mut dup_com = p.clone();
+    dup_com.commitment.pks[0][1] = dup_com.commitment.pks[0][0].clone();
+    assert!(matches!(labels_from_opening(&dup_com, &opening), Err(RecoverError::Opening(_))));
+
+    // Truncated label table.
+    let mut trunc_table = p.clone();
+    trunc_table.tables[0].rows.clear();
+    assert!(matches!(labels_from_opening(&trunc_table, &opening), Err(RecoverError::Opening(_))));
+
+    // Wrong-length payload with matching forged value commitment (must not panic at 16-byte conversion).
+    let mut bad_len = p.clone();
+    let sp = BYTE_SCHEME.space().unwrap();
+    let val = p.commitment.verify_digit(0, &opening.digits[0]).unwrap();
+    let rank = sp.rank(&val.codeword).unwrap() as usize;
+    let short_payload = vec![0xAAu8; 15];
+    let pad = pqcd::hash::pad(
+        &opening.digits[0].openers.iter().flat_map(|o| o.iter().copied()).collect::<Vec<u8>>(),
+        &[p.table_id.as_slice(), &0u64.to_le_bytes()].concat(),
+        short_payload.len(),
+    );
+    bad_len.tables[0].rows[rank] = pad.iter().zip(&short_payload).map(|(a, b)| a ^ b).collect();
+    bad_len.value_commitments[0][val.value as usize] = pqcd::hash::tagged(
+        "pqcd/value",
+        &[&[p.table_id.as_slice(), &0u64.to_le_bytes()].concat(), &val.value.to_le_bytes(), &short_payload],
+    );
+    assert_eq!(labels_from_opening(&bad_len, &opening), Err(RecoverError::LabelCommitment { byte: 0 }));
+}

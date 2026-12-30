@@ -24,6 +24,10 @@ impl fmt::Debug for CodewordSpace {
     }
 }
 
+/// Upper bound on DP table cells (`(k + 1) * (k * (l - 1) + 1)`) to prevent OOM on
+/// untrusted `(k, l)` parameters.
+pub const MAX_DP_CELLS: usize = 1_000_000;
+
 /// The middle-rank sum `R = floor(k (L-1) / 2)`, which maximises the antichain
 /// (de Bruijn, Tengbergen and Kruyswijk).
 pub const fn middle_rank(k: u32, l: u32) -> u32 {
@@ -31,12 +35,30 @@ pub const fn middle_rank(k: u32, l: u32) -> u32 {
 }
 
 impl CodewordSpace {
-    /// Build the space for `k` chains of length `L` at the middle rank.
-    pub fn new(k: u32, l: u32) -> Self {
-        assert!(k >= 2 && l >= 2, "need k >= 2 and L >= 2");
-        let r = middle_rank(k, l);
-        let max = (k * (l - 1)) as usize;
-        let mut ways = vec![vec![0u128; max + 1]; k as usize + 1];
+    /// Fallible constructor that bounds allocation, prevents arithmetic overflow,
+    /// and ensures `bits() <= 63` so decoded values fit losslessly in `u64`.
+    pub fn try_new(k: u32, l: u32) -> Result<Self, String> {
+        if k < 2 || l < 2 {
+            return Err("need k >= 2 and L >= 2".into());
+        }
+        let max_u32 = k
+            .checked_mul(l - 1)
+            .ok_or_else(|| "k * (L - 1) overflows u32".to_string())?;
+        let r = max_u32 / 2;
+        let max = max_u32 as usize;
+        let rows = (k as usize)
+            .checked_add(1)
+            .ok_or_else(|| "k + 1 overflows usize".to_string())?;
+        let cols = max
+            .checked_add(1)
+            .ok_or_else(|| "max + 1 overflows usize".to_string())?;
+        let cells = rows
+            .checked_mul(cols)
+            .ok_or_else(|| "DP table size overflows usize".to_string())?;
+        if cells > MAX_DP_CELLS {
+            return Err(format!("DP table too large ({cells} cells > {MAX_DP_CELLS})"));
+        }
+        let mut ways = vec![vec![0u128; cols]; rows];
         ways[0][0] = 1;
         for m in 1..=k as usize {
             for s in 0..=max {
@@ -45,12 +67,23 @@ impl CodewordSpace {
                     if a > s {
                         break;
                     }
-                    acc += ways[m - 1][s - a];
+                    acc = acc
+                        .checked_add(ways[m - 1][s - a])
+                        .ok_or_else(|| "codeword count overflows u128".to_string())?;
                 }
                 ways[m][s] = acc;
             }
         }
-        Self { k, l, r, ways }
+        let count = ways[k as usize][r as usize];
+        if count == 0 || count.ilog2() > 63 {
+            return Err("codeword bit capacity must be in 1..=63".into());
+        }
+        Ok(Self { k, l, r, ways })
+    }
+
+    /// Build the space for `k` chains of length `L` at the middle rank.
+    pub fn new(k: u32, l: u32) -> Self {
+        Self::try_new(k, l).expect("valid codeword space parameters")
     }
 
     /// Number of chains per digit.

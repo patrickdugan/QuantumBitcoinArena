@@ -14,7 +14,7 @@ use bitcoin::script::{Builder, PushBytesBuf};
 use bitcoin::ScriptBuf;
 
 use crate::codeword::CodewordSpace;
-use crate::hash::{derive_secret, Digest, HashKind};
+use crate::hash::{ct_eq, derive_secret, Digest, HashKind};
 
 /// Which one-time commitment is used per digit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -97,15 +97,16 @@ impl Scheme {
         nbits.div_ceil(self.bits_per_digit() as usize)
     }
 
-    /// Validate parameters (power-of-two `L`, `k >= 2`).
+    /// Validate parameters (power-of-two `L` in `2..=1024`, `k >= 2`, and bounded `CodewordSpace`).
     pub fn validate(&self) -> Result<(), String> {
         if let Scheme::Acw { k, l, .. } = *self {
             if k < 2 {
                 return Err("k must be >= 2".into());
             }
-            if l < 2 || !l.is_power_of_two() {
-                return Err("L must be a power of two >= 2 (the bare-count verifier relies on L = 2^w)".into());
+            if l < 2 || !l.is_power_of_two() || l > 1024 {
+                return Err("L must be a power of two in 2..=1024 (the bare-count verifier relies on L = 2^w)".into());
             }
+            CodewordSpace::try_new(k, l)?;
         }
         Ok(())
     }
@@ -186,6 +187,15 @@ pub struct SecretKey {
 impl fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SecretKey({}, {} digits, <redacted>)", self.scheme.name(), self.n_digits)
+    }
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        for b in &mut self.master {
+            *b = 0;
+        }
+        std::hint::black_box(&self.master);
     }
 }
 
@@ -330,6 +340,9 @@ impl Commitment {
     /// Check the garbler-chosen commitment for structural defects. An evaluator
     /// must run this on every commitment it is about to trust.
     pub fn validate(&self) -> Result<(), CommitmentDefect> {
+        if self.scheme.validate().is_err() {
+            return Err(CommitmentDefect::Shape);
+        }
         let hk = self.scheme.hash();
         let want = self.scheme.pks_per_digit();
         let mut seen: std::collections::HashMap<&[u8], usize> = std::collections::HashMap::new();
@@ -357,8 +370,16 @@ impl Commitment {
 
     /// Verify one digit with the exact acceptance semantics of the script.
     pub fn verify_digit(&self, d: usize, o: &DigitOpening) -> Result<DigitValue, VerifyError> {
+        if self.scheme.validate().is_err() {
+            return Err(VerifyError::Arity { digit: d });
+        }
         let hk = self.scheme.hash();
-        let pks = &self.pks[d];
+        let Some(pks) = self.pks.get(d) else {
+            return Err(VerifyError::DigitCount { expected: self.pks.len(), got: d.saturating_add(1) });
+        };
+        if pks.len() != self.scheme.pks_per_digit() {
+            return Err(VerifyError::Arity { digit: d });
+        }
         if o.openers.iter().any(|x| x.len() != hk.len()) {
             return Err(VerifyError::DigestLen { digit: d });
         }
@@ -371,7 +392,7 @@ impl Commitment {
                 if bit != 0 && bit != 1 {
                     return Err(VerifyError::OutOfRange { digit: d });
                 }
-                if hk.digest(&o.openers[0]) != pks[bit as usize] {
+                if !ct_eq(&hk.digest(&o.openers[0]), &pks[bit as usize]) {
                     return Err(VerifyError::ChainMismatch { digit: d, chain: bit as usize });
                 }
                 Ok(DigitValue { value: bit as u64, codeword: vec![] })
@@ -381,9 +402,9 @@ impl Commitment {
                     return Err(VerifyError::Arity { digit: d });
                 }
                 let h = hk.digest(&o.openers[0]);
-                if h == pks[0] {
+                if ct_eq(&h, &pks[0]) {
                     Ok(DigitValue { value: 0, codeword: vec![] })
-                } else if h == pks[1] {
+                } else if ct_eq(&h, &pks[1]) {
                     Ok(DigitValue { value: 1, codeword: vec![] })
                 } else {
                     Err(VerifyError::ChainMismatch { digit: d, chain: 0 })
@@ -394,7 +415,7 @@ impl Commitment {
                 if o.openers.len() != k || o.posted.len() != k - 1 {
                     return Err(VerifyError::Arity { digit: d });
                 }
-                let sp = CodewordSpace::new(k as u32, l);
+                let sp = CodewordSpace::try_new(k as u32, l).map_err(|_| VerifyError::Arity { digit: d })?;
                 let mut coords = Vec::with_capacity(k);
                 let mut sum: i64 = 0;
                 for j in 0..k - 1 {
@@ -402,21 +423,21 @@ impl Commitment {
                     if a < 0 || a >= i64::from(l) {
                         return Err(VerifyError::OutOfRange { digit: d });
                     }
-                    if hk.iterate(&o.openers[j], a as u32) != pks[j] {
+                    if !ct_eq(&hk.iterate(&o.openers[j], a as u32), &pks[j]) {
                         return Err(VerifyError::ChainMismatch { digit: d, chain: j });
                     }
-                    sum += a;
+                    sum = sum.checked_add(a).ok_or(VerifyError::OutOfRange { digit: d })?;
                     coords.push(a as u32);
                 }
-                let last = i64::from(sp.r()) - sum;
+                let last = i64::from(sp.r()).checked_sub(sum).ok_or(VerifyError::OutOfRange { digit: d })?;
                 if last < 0 || last >= i64::from(l) {
                     return Err(VerifyError::OutOfRange { digit: d });
                 }
-                if hk.iterate(&o.openers[k - 1], last as u32) != pks[k - 1] {
+                if !ct_eq(&hk.iterate(&o.openers[k - 1], last as u32), &pks[k - 1]) {
                     return Err(VerifyError::ChainMismatch { digit: d, chain: k - 1 });
                 }
                 coords.push(last as u32);
-                let value = sp.decode_value(&coords).expect("admissible by construction");
+                let value = sp.decode_value(&coords).ok_or(VerifyError::OutOfRange { digit: d })?;
                 Ok(DigitValue { value, codeword: coords })
             }
         }
@@ -615,8 +636,9 @@ impl Opening {
     /// stack read off a confirmed transaction. `None` if the item count is not a whole
     /// number of digits or a posted number is not a Script number.
     pub fn from_witness_stack(scheme: &Scheme, stack: &[Vec<u8>]) -> Option<Opening> {
+        scheme.validate().ok()?;
         let per = scheme.witness_items_per_digit();
-        if stack.len() % per != 0 {
+        if per == 0 || stack.len() % per != 0 {
             return None;
         }
         let mut digits = vec![];

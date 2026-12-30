@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 
 fn main() {
     let rpc = Rpc::new(18643, "pqcd", "pqcd-regtest-only");
+    rpc.assert_regtest().expect("node must be running Bitcoin regtest");
     let w = Some("pqcd");
     let _ = rpc.call(None, "loadwallet", json!(["pqcd"]));
     let secp = Secp256k1::new();
@@ -53,7 +54,7 @@ fn main() {
             version: Version::TWO,
             lock_time: LockTime::ZERO,
             input: vec![TxIn { previous_output: OutPoint { txid: Txid::from_str(&fund).unwrap(), vout: vout_n }, script_sig: ScriptBuf::new(), sequence: Sequence::ENABLE_RBF_NO_LOCKTIME, witness: Witness::new() }],
-            output: vec![TxOut { value: Amount::from_sat(vout_val - 5_000), script_pubkey: dest.script_pubkey() }],
+            output: vec![TxOut { value: Amount::from_sat(vout_val.checked_sub(5_000).expect("funded output covers fee")), script_pubkey: dest.script_pubkey() }],
         };
         let prevout = TxOut { value: Amount::from_sat(vout_val), script_pubkey: ScriptBuf::new_p2tr_tweaked(info.output_key()) };
         let leaf_hash = TapLeafHash::from_script(&leaf, LeafVersion::TapScript);
